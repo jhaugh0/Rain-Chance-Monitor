@@ -1,0 +1,60 @@
+# Home Assistant: local control of the LED Weather Monitor (no cloud).
+# Paste into configuration.yaml (merge with any existing switch:/sensor:/rest_command: sections)
+# and restart Home Assistant.
+#
+# - Replace 192.168.1.50 with the device's IP (a DHCP reservation keeps it stable)
+#   or with http://LEDWeatherMonitorclock.local / http://LEDWeatherMonitorbar.local.
+# - If WEB.PASSWORD is set on the device, put it in secrets.yaml as rain_monitor_password.
+#   If it is blank, delete every username/password line below.
+#
+# API: GET /api/state  -> {"on", "brightness", "mode", "scheduled_on", "override"}
+#      POST /api/state with any of {"on": true|false, "brightness": 1-100, "mode": "schedule"|"manual"}
+
+switch:
+  - platform: rest
+    name: Rain Monitor
+    resource: http://192.168.1.50/api/state
+    body_on: '{"on": true}'
+    body_off: '{"on": false}'
+    is_on_template: "{{ value_json.on }}"
+    headers:
+      Content-Type: application/json
+    username: admin
+    password: !secret rain_monitor_password
+
+sensor:
+  - platform: rest
+    name: Rain Monitor Schedule Mode
+    resource: http://192.168.1.50/api/state
+    value_template: "{{ value_json.mode }}"
+    json_attributes: [on, brightness, scheduled_on, override]
+    scan_interval: 60
+    username: admin
+    password: !secret rain_monitor_password
+
+rest_command:
+  # action: rest_command.rain_monitor_brightness  data: {brightness: 30}
+  rain_monitor_brightness:
+    url: http://192.168.1.50/api/state
+    method: post
+    content_type: application/json
+    payload: '{"brightness": {{ brightness | int }}}'
+    username: admin
+    password: !secret rain_monitor_password
+  # action: rest_command.rain_monitor_mode  data: {mode: manual}   (or schedule)
+  rain_monitor_mode:
+    url: http://192.168.1.50/api/state
+    method: post
+    content_type: application/json
+    payload: '{"mode": "{{ mode }}"}'
+    username: admin
+    password: !secret rain_monitor_password
+
+# Example: in manual mode, let Home Assistant run the schedule.
+# automation:
+#   - alias: Rain Monitor on at sunrise
+#     triggers: [{trigger: sun, event: sunrise}]
+#     actions: [{action: switch.turn_on, target: {entity_id: switch.rain_monitor}}]
+#   - alias: Rain Monitor off at bedtime
+#     triggers: [{trigger: time, at: "22:30:00"}]
+#     actions: [{action: switch.turn_off, target: {entity_id: switch.rain_monitor}}]

@@ -16,12 +16,18 @@ CONFIG_FILE = "config.json"
 VERSION_TRACKER_FILE = 'version.txt'
 RUN_LOG = 'run.log'
 ERROR_LOG = 'error.log'
+POINT_CACHE_FILE = 'point_cache.json'   # weather.gov forecast URL for LOCATION, so /points isn't hit every refresh
+POINT_CACHE_SECONDS = 24 * 3600
 FORCE_SETUP_FILE = 'force_setup'   # written by the web page to boot straight into the setup hotspot
 Run_Log = ''
 CLOCK = {}          # filled by generate_clock_map() when LED TYPE is 'clock'
 PIN_DATA = None     # last forecast pulled from weather.gov (reused between LED steps)
 LAST_REFRESH = 0    # time.time() of the last full network refresh
 FORCE_REFRESH = False   # set by the web page to pull a new forecast immediately
+WAKE = False            # set when the LEDs are switched on/off remotely: redraw now, from cache if it is fresh
+POWER_STATE_FILE = 'power_state'   # on/off state remembered across restarts in 'manual' schedule mode
+OVERRIDE = None         # 'schedule' mode: (on, scheduled_on_when_set) until the schedule next changes
+MANUAL_ON = True        # 'manual' mode: whether the LEDs are on
 
 RTC = machine.RTC()
 WLAN = network.WLAN(network.STA_IF)
@@ -30,6 +36,8 @@ AP_MODE = False         # True while broadcasting the setup hotspot
 CONFIG_ERROR = ''       # set if the LEDs could not be initialised from the config
 WEB = None              # listening HTTP socket
 DNS = None              # captive-portal DNS socket (hotspot mode only)
+SSDP = None             # Hue bridge discovery socket, so Alexa can find the device
+SSDP_IP = ''            # IP address the discovery socket joined the multicast group with
 POLLER = None
 RESTART_PENDING = False
 UPTIME_MS = 0
@@ -74,9 +82,15 @@ BASE_CONFIG = {
         "LONGITUDE" : ""
     },
     "LED" : {                        # applies to both bar and clock displays
+        "SCHEDULE_MODE" : "schedule",  # schedule: ON/OFF_HOUR, voice/remote commands override until the next change
+                                       # manual: ignore ON/OFF_HOUR, on/off only from Alexa / Home Assistant / web page
         "ON_HOUR" : 7,
         "OFF_HOUR" : 22,
         "BRIGHTNESS" : 10
+    },
+    "SMART_HOME" : {
+        "ALEXA" : True,                # appear to Alexa as a dimmable light (local Hue bridge emulation, needs WEB.PORT 80)
+        "DEVICE_NAME" : "Rain Monitor" # name Alexa uses ("Alexa, turn off Rain Monitor"); re-run discovery after changing
     },
     "WEB" : {
         "PORT" : 80,
@@ -86,7 +100,7 @@ BASE_CONFIG = {
 
 # Settings that only take effect after a restart. A section path (e.g. 'HARDWARE')
 # covers everything inside it, including settings added later from the web page.
-RESTART_KEYS = ('NETWORK.SSID', 'NETWORK.PSK', 'NETWORK.AP_PSK', 'WEB.PORT', 'HARDWARE')
+RESTART_KEYS = ('NETWORK.SSID', 'NETWORK.PSK', 'NETWORK.AP_PSK', 'WEB.PORT', 'HARDWARE', 'SMART_HOME.ALEXA')
 
 # (name, standard UTC offset in hours, observes DST). weather.gov is US-only, so US zones.
 TIMEZONE_LIST = (
@@ -107,6 +121,7 @@ CHOICES = {
     'HARDWARE.CLOCK_CONFIG.DIRECTION': ['cw', 'ccw'],
     'HARDWARE.BAR_CONFIG.CABLE_SIDE': ['left', 'right'],
     'TIME.TIMEZONE': [z[0] for z in TIMEZONE_LIST],
+    'LED.SCHEDULE_MODE': ['schedule', 'manual'],
 }
 
 MISSING = object()
@@ -223,15 +238,43 @@ class WeatherGOV():
         self.latitude = str(round(float(CONFIG['LOCATION']['LATITUDE']), 4))
         self.longitude = str(round(float(CONFIG['LOCATION']['LONGITUDE']), 4))
         self.headers = {'user-agent':'unpadded_viselike357@simplelogin.com'}
-    def get_point(self):
+    def read_cached_point(self):
+        try:
+            with open(POINT_CACHE_FILE, 'r') as f:
+                cache = json.loads(f.read())
+        except Exception:
+            return None
+        if cache.get('lat') != self.latitude or cache.get('lon') != self.longitude:
+            log('  >> Cached forecast endpoint is for a different location, ignoring it')
+            return None
+        age = time.time() - cache.get('time', 0)
+        if not 0 <= age < POINT_CACHE_SECONDS:      # also catches a clock that jumped backwards
+            log('  >> Cached forecast endpoint is older than 24 hours')
+            return None
+        log(f'  >> Using cached forecast endpoint ({fmt_duration(age)} old)')
+        return cache.get('url')
+    def write_cached_point(self, url):
+        try:
+            with open(POINT_CACHE_FILE, 'w') as f:
+                f.write(json.dumps({'lat': self.latitude, 'lon': self.longitude, 'url': url, 'time': time.time()}))
+        except Exception as e:
+            log(f'  >> Could not cache forecast endpoint: {e}')
+    def get_point(self, use_cache=True):
+        if use_cache:
+            cached = self.read_cached_point()
+            if cached:
+                return cached
         log('  >> Getting point data/endpoint by geo coords')
         url = self.base + '/points/' + self.latitude + ',' + self.longitude
         point = r.get(url, headers=self.headers)
         forecast_endpoint = point.json()['properties']['forecastHourly']
+        self.write_cached_point(forecast_endpoint)
         return forecast_endpoint
     def get_forecast(self, endpoint):
         log('  >> Getting forecast data from endpoint')
         forecast = r.get(endpoint, headers=self.headers)
+        if forecast.status_code != 200:
+            raise ValueError(f'forecast request returned HTTP {forecast.status_code}')
         return forecast.json()
     def filter_forecast(self, forecast):
         log('  >> Filtering forecast data')
@@ -248,9 +291,21 @@ class WeatherGOV():
         return hours
     def main(self):
         endpoint = self.get_point()
-        forecast = self.get_forecast(endpoint)
+        try:
+            forecast = self.get_forecast(endpoint)
+        except Exception as e:
+            # weather.gov occasionally moves grid points; look the location up again before giving up.
+            log(f'  >> Forecast failed ({e}), refreshing the endpoint and retrying')
+            remove_file(POINT_CACHE_FILE)
+            forecast = self.get_forecast(self.get_point(use_cache=False))
         filtered = self.filter_forecast(forecast)
         return filtered
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 def wait(seconds, interruptible=False):
     # Drop-in for time.sleep() that keeps answering web requests while it waits.
@@ -258,7 +313,7 @@ def wait(seconds, interruptible=False):
     end = time.ticks_add(time.ticks_ms(), int(seconds * 1000))
     while True:
         remaining = time.ticks_diff(end, time.ticks_ms())
-        if remaining <= 0 or (interruptible and FORCE_REFRESH):
+        if remaining <= 0 or (interruptible and (FORCE_REFRESH or WAKE)):
             return
         step = min(remaining, 250)
         if not service_web(step):
@@ -479,6 +534,7 @@ def manage_wifi(action='connect', useLEDs=True):
             return True
     elif action == 'disconnect':
         log('Disconnecting WiFi')
+        stop_ssdp()                 # multicast membership is lost with the connection; rejoined after reconnecting
         if WLAN.active():
             WLAN.disconnect()
             log('Disabling WiFi')
@@ -698,14 +754,122 @@ def map_hours_to_pins(clock):
     set_LEDs(strip=temp_strip(), color='cyan', brightness=1)
     return pinData
 
-def is_off_hours():
+def schedule_mode():
+    return CONFIG['LED'].get('SCHEDULE_MODE', 'schedule')
+
+def scheduled_on():
+    # What ON_HOUR / OFF_HOUR say, ignoring any override.
     if 'HOUR' not in globals():
-        return False
-    return HOUR >= CONFIG['LED']['OFF_HOUR'] or HOUR < CONFIG['LED']['ON_HOUR']
+        return True
+    return not (HOUR >= CONFIG['LED']['OFF_HOUR'] or HOUR < CONFIG['LED']['ON_HOUR'])
+
+def leds_should_be_on():
+    global OVERRIDE
+    if schedule_mode() == 'manual':
+        return MANUAL_ON
+    sched = scheduled_on()
+    if OVERRIDE is not None:
+        if OVERRIDE[1] == sched:
+            return OVERRIDE[0]
+        log('Schedule changed, ending the remote on/off override')
+        OVERRIDE = None
+    return sched
+
+def is_off_hours():
+    return not leds_should_be_on()
+
+def refresh_clock():
+    # Re-read the time outside the main loop (web requests), once it has been synced.
+    if 'HOUR' in globals() and time.localtime()[0] >= 2024:
+        local_time_dst()
+
+def load_power_state():
+    global MANUAL_ON
+    try:
+        MANUAL_ON = read_text(POWER_STATE_FILE).strip() != '0'
+    except Exception:
+        MANUAL_ON = True
+
+def save_power_state():
+    try:
+        with open(POWER_STATE_FILE, 'w') as f:
+            f.write('1' if MANUAL_ON else '0')
+    except Exception as e:
+        log(f'  Could not save power state: {e}')
+
+def save_setting(path, value):
+    # Change one setting live and in config.json.
+    set_path(CONFIG, path, value)
+    try:
+        saved = read_saved_config()
+        set_path(saved, path, value)
+        write_config(saved)
+    except Exception as e:
+        log(f'  Could not save {path}: {e}')
+
+def set_power(on, source):
+    global OVERRIDE, MANUAL_ON, WAKE
+    on = bool(on)
+    if schedule_mode() == 'manual':
+        MANUAL_ON = on
+        save_power_state()
+        log(f'{source}: LEDs turned {"on" if on else "off"} (manual mode)')
+    else:
+        refresh_clock()
+        sched = scheduled_on()
+        OVERRIDE = None if on == sched else (on, sched)
+        log(f'{source}: LEDs turned {"on" if on else "off"}' + (' until the schedule next changes' if OVERRIDE else ' (matches schedule)'))
+    if not on:
+        set_LEDs(color='off')
+    WAKE = True
+
+def set_brightness(level, source):
+    global WAKE
+    level = max(1, min(100, int(round(level))))
+    if level != CONFIG['LED']['BRIGHTNESS']:
+        save_setting('LED.BRIGHTNESS', level)
+        log(f'{source}: brightness set to {level}')
+    WAKE = True
+
+def mode_changed(was_on):
+    # Switching modes keeps the LEDs as they are; 'manual' then holds that state until told otherwise.
+    global OVERRIDE, MANUAL_ON, WAKE
+    OVERRIDE = None
+    if schedule_mode() == 'manual':
+        MANUAL_ON = was_on
+        save_power_state()
+    log(f'Schedule mode is now {schedule_mode()}')
+    WAKE = True
+
+def set_schedule_mode(mode, source):
+    if mode == schedule_mode():
+        return
+    was_on = leds_should_be_on()
+    save_setting('LED.SCHEDULE_MODE', mode)
+    log(f'{source}: schedule mode changed')
+    mode_changed(was_on)
+
+def power_status():
+    refresh_clock()
+    on = leds_should_be_on()
+    return {'ok': True, 'on': on, 'brightness': CONFIG['LED']['BRIGHTNESS'], 'mode': schedule_mode(),
+            'scheduled_on': scheduled_on(), 'override': OVERRIDE is not None and schedule_mode() != 'manual'}
+
+def power_text():
+    s = power_status()
+    text = 'On' if s['on'] else 'Off'
+    if s['mode'] == 'manual':
+        return text + ' (manual mode, schedule ignored)'
+    if s['override']:
+        return text + ' (override until the schedule next changes)'
+    return text + ' (schedule {}:00 to {}:00)'.format(CONFIG['LED']['ON_HOUR'], CONFIG['LED']['OFF_HOUR'])
 
 def send_map_to_leds(pinData):
     if is_clock():
         local_time_dst()    # network calls take a while, re-read the time right before drawing
+    if is_off_hours():      # switched off remotely while the forecast was downloading
+        set_LEDs(color='off')
+        return
     rainData = {}
     for hour in pinData.keys():
         value = pinData[hour]
@@ -832,6 +996,213 @@ def dns_reply():
     except OSError:
         pass
 
+# ---------------------------------------------------------------------------
+# Alexa: emulate a Hue bridge on the local network (no cloud or skill needed)
+# ---------------------------------------------------------------------------
+
+SSDP_GROUP = '239.255.255.250'
+HUE_USER = 'ledweathermonitor'      # handed to the Echo when it "pairs"; any username is accepted
+OWN_API = ('info', 'config', 'log', 'refresh', 'restart', 'setup-mode', 'state')
+
+def alexa_enabled():
+    return bool(CONFIG.get('SMART_HOME', {}).get('ALEXA', True))
+
+def device_name():
+    return CONFIG.get('SMART_HOME', {}).get('DEVICE_NAME', '') or 'Rain Monitor'
+
+def web_port():
+    return int(CONFIG['WEB'].get('PORT', 80))
+
+def ip_bytes(ip):
+    return bytes(int(x) for x in ip.split('.'))
+
+def mac_hex():
+    try:
+        return binascii.hexlify(WLAN.config('mac')).decode()
+    except Exception:
+        return '000000000000'
+
+def bridge_uuid():
+    return '2f402f80-da50-11e1-9b23-' + mac_hex()
+
+def start_ssdp():
+    # Join the SSDP multicast group so Echo devices discover us. Safe to call repeatedly:
+    # does nothing while already listening on the current IP.
+    global SSDP, SSDP_IP
+    if not alexa_enabled() or AP_MODE or POLLER is None:
+        return
+    ip = current_ip()
+    if SSDP is not None and ip == SSDP_IP:
+        return
+    stop_ssdp()
+    if ip == '0.0.0.0':
+        return
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(socket.getaddrinfo('0.0.0.0', 1900)[0][-1])
+        s.setsockopt(getattr(socket, 'IPPROTO_IP', 0), getattr(socket, 'IP_ADD_MEMBERSHIP', 3),
+                     ip_bytes(SSDP_GROUP) + ip_bytes(ip))
+        s.setblocking(False)
+    except Exception as e:
+        log(f'Alexa discovery not started: {e}')
+        if s is not None:
+            s.close()
+        return
+    SSDP, SSDP_IP = s, ip
+    POLLER.register(s, select.POLLIN)
+    log(f'Alexa discovery listening as "{device_name()}"')
+    if web_port() != 80:
+        log('  WARNING: Echo devices only talk to Hue bridges on port 80, set WEB.PORT to 80')
+
+def stop_ssdp():
+    global SSDP, SSDP_IP
+    if SSDP is None:
+        return
+    try:
+        POLLER.unregister(SSDP)
+    except Exception:
+        pass
+    try:
+        SSDP.close()
+    except Exception:
+        pass
+    SSDP, SSDP_IP = None, ''
+
+def ssdp_reply():
+    for _ in range(4):
+        try:
+            data, addr = SSDP.recvfrom(1024)
+        except OSError:
+            return
+        if b'M-SEARCH' not in data:
+            continue
+        if b'upnp:rootdevice' in data:
+            st = 'upnp:rootdevice'
+        elif b'ssdp:all' in data or b'device:basic:1' in data:
+            st = 'urn:schemas-upnp-org:device:basic:1'
+        else:
+            continue
+        mac = mac_hex().upper()
+        reply = ('HTTP/1.1 200 OK\r\n'
+                 'CACHE-CONTROL: max-age=100\r\n'
+                 'EXT:\r\n'
+                 'LOCATION: http://{}:{}/description.xml\r\n'
+                 'SERVER: FreeRTOS/6.0.5, UPnP/1.0, IpBridge/1.17.0\r\n'
+                 'hue-bridgeid: {}\r\n'
+                 'ST: {}\r\n'
+                 'USN: uuid:{}::{}\r\n\r\n').format(SSDP_IP, web_port(), mac[:6] + 'FFFE' + mac[6:],
+                                                     st, bridge_uuid(), st)
+        try:
+            SSDP.sendto(reply.encode(), addr)
+        except OSError:
+            pass
+
+def description_xml():
+    # Echo devices only accept a bridge that describes itself as a Hue bridge 2012 model.
+    return ('<?xml version="1.0" encoding="UTF-8" ?>'
+            '<root xmlns="urn:schemas-upnp-org:device-1-0">'
+            '<specVersion><major>1</major><minor>0</minor></specVersion>'
+            '<URLBase>http://{0}:{1}/</URLBase><device>'
+            '<deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType>'
+            '<friendlyName>{2} ({0})</friendlyName>'
+            '<manufacturer>Royal Philips Electronics</manufacturer>'
+            '<manufacturerURL>http://www.philips.com</manufacturerURL>'
+            '<modelDescription>Philips hue Personal Wireless Lighting</modelDescription>'
+            '<modelName>Philips hue bridge 2012</modelName>'
+            '<modelNumber>929000226503</modelNumber>'
+            '<modelURL>http://www.meethue.com</modelURL>'
+            '<serialNumber>{3}</serialNumber>'
+            '<UDN>uuid:{4}</UDN>'
+            '</device></root>').format(current_ip(), web_port(), hostname(), mac_hex(), bridge_uuid())
+
+def is_hue_path(path):
+    if not alexa_enabled() or AP_MODE:
+        return False
+    if path in ('/description.xml', '/api', '/api/'):
+        return True
+    parts = path.split('/')
+    return len(parts) > 2 and parts[1] == 'api' and parts[2] not in OWN_API
+
+def hue_bri():
+    return max(1, min(254, round(CONFIG['LED']['BRIGHTNESS'] * 254 / 100)))
+
+def hue_light():
+    mac = mac_hex()
+    uid = ':'.join(mac[i:i + 2] for i in range(0, 12, 2)) + ':00:01-0b'
+    return {'state': {'on': leds_should_be_on(), 'bri': hue_bri(), 'alert': 'none',
+                      'mode': 'homeautomation', 'reachable': True},
+            'type': 'Dimmable light', 'name': device_name(), 'modelid': 'LWB010',
+            'manufacturername': 'LEDWeatherMonitor', 'productname': 'Weather display',
+            'uniqueid': uid, 'swversion': '1.0'}
+
+def hue_error(conn, kind, address, text):
+    respond(conn, [{'error': {'type': kind, 'address': address, 'description': text}}])
+
+def handle_hue(conn, method, path, body):
+    if path == '/description.xml':
+        return respond(conn, description_xml(), ctype='text/xml')
+    parts = [p for p in path.split('/') if p]          # ['api', user, 'lights', '1', 'state']
+    if len(parts) == 1:
+        if method == 'POST':
+            log('Alexa paired with the emulated Hue bridge')
+            return respond(conn, [{'success': {'username': HUE_USER}}])
+        return hue_error(conn, 1, '/', 'unauthorized user')
+    rest = parts[2:]
+    if not rest:
+        return respond(conn, {'lights': {'1': hue_light()}})
+    if rest[0] != 'lights':
+        return respond(conn, {})                        # groups, scenes, config: nothing to report
+    if len(rest) == 1:
+        return respond(conn, {'1': hue_light()})
+    if rest[1] != '1':
+        return hue_error(conn, 3, '/lights/' + rest[1], 'resource, /lights/' + rest[1] + ', not available')
+    if len(rest) == 2:
+        return respond(conn, hue_light())
+    if rest[2] != 'state' or method not in ('PUT', 'POST'):
+        return hue_error(conn, 4, path, 'method not available')
+    try:
+        req = json.loads(body.decode() or '{}')
+    except Exception:
+        return hue_error(conn, 2, '/lights/1/state', 'body contains invalid json')
+    results = []
+    if 'bri' in req:
+        set_brightness(max(1, min(254, int(req['bri']))) * 100 / 254, 'Alexa')
+        results.append({'success': {'/lights/1/state/bri': req['bri']}})
+    if 'on' in req:
+        set_power(req['on'], 'Alexa')
+        results.append({'success': {'/lights/1/state/on': bool(req['on'])}})
+    respond(conn, results)
+
+def set_state_from_web(conn, body):
+    # Local control API for Home Assistant (and the web page): JSON with any of on, brightness, mode.
+    try:
+        req = json.loads(body.decode() or '{}')
+        if not isinstance(req, dict):
+            raise ValueError('body must be a JSON object')
+    except Exception as e:
+        return respond(conn, {'ok': False, 'errors': [str(e)]}, '400 Bad Request')
+    errors = []
+    mode = req.get('mode')
+    if mode is not None and mode not in CHOICES['LED.SCHEDULE_MODE']:
+        errors.append('mode must be one of ' + ', '.join(CHOICES['LED.SCHEDULE_MODE']))
+    level = req.get('brightness')
+    if level is not None and (isinstance(level, bool) or not isinstance(level, (int, float)) or not 1 <= level <= 100):
+        errors.append('brightness must be a number from 1 to 100')
+    on = req.get('on')
+    if on is not None and not isinstance(on, bool):
+        errors.append('on must be true or false')
+    if errors:
+        return respond(conn, {'ok': False, 'errors': errors}, '400 Bad Request')
+    if mode is not None:
+        set_schedule_mode(mode, 'Remote')
+    if level is not None:
+        set_brightness(level, 'Remote')
+    if on is not None:
+        set_power(on, 'Remote')
+    respond(conn, power_status())
+
 def service_web(timeout_ms=0):
     # Handle any pending web/DNS traffic, blocking up to timeout_ms. Returns False if no server is running.
     if POLLER is None:
@@ -844,6 +1215,8 @@ def service_web(timeout_ms=0):
     if events:
         if DNS is not None:
             dns_reply()
+        if SSDP is not None:
+            ssdp_reply()
         accept_clients()
     if RESTART_PENDING:
         log('Restart requested from web page')
@@ -920,6 +1293,8 @@ def authorized(headers):
 def handle_http(conn):
     global FORCE_REFRESH, RESTART_PENDING
     method, path, headers, body = read_request(conn)
+    if is_hue_path(path):
+        return handle_hue(conn, method, path, body)     # Alexa can't log in, so these skip the password
     if not authorized(headers):
         return respond(conn, 'Login required', '401 Unauthorized', 'text/plain',
                        'WWW-Authenticate: Basic realm="LEDWeatherMonitor"\r\n')
@@ -932,6 +1307,10 @@ def handle_http(conn):
                        'choices': CHOICES, 'restart_keys': RESTART_KEYS})
     elif path == '/api/config' and method == 'POST':
         save_config_from_web(conn, body)
+    elif path == '/api/state' and method == 'GET':
+        respond(conn, power_status())
+    elif path == '/api/state' and method == 'POST':
+        set_state_from_web(conn, body)
     elif path == '/api/log':
         respond(conn, {'run': Run_Log, 'error': read_text(ERROR_LOG)})
     elif path == '/api/refresh' and method == 'POST':
@@ -1020,7 +1399,10 @@ def save_config_from_web(conn, body):
         return respond(conn, {'ok': False, 'errors': [str(e)]}, '400 Bad Request')
     restart = any(get_path(old, p) != get_path(new, p) for p in RESTART_KEYS)
     restart = restart or any(get_path(CONFIG, p) != get_path(new, p) for p in RESTART_KEYS)
+    was_on, old_mode = leds_should_be_on(), schedule_mode()
     apply_live(new)
+    if schedule_mode() != old_mode:
+        mode_changed(was_on)
     FORCE_REFRESH = True
     log('Configuration saved from web page')
     respond(conn, {'ok': True, 'restart_required': restart})
@@ -1079,6 +1461,10 @@ def device_info():
         t = local_now()
         return '{:04d}-{:02d}-{:02d} {:02d}:{:02d}'.format(t[0], t[1], t[2], t[3], t[4])
     add('Local time', clock_text)
+    if not AP_MODE:
+        add('LEDs', power_text)
+        add('Alexa', lambda: ('discoverable as "' + device_name() + '"' + ('' if SSDP else ' (discovery not running)')
+                              + ('' if web_port() == 80 else ', needs WEB.PORT 80')) if alexa_enabled() else 'disabled')
     add('Last forecast', lambda: ('never' if PIN_DATA is None else fmt_duration(time.time() - LAST_REFRESH) + ' ago'))
     add('Code version', lambda: (read_text(VERSION_TRACKER_FILE)[:7] or 'unknown'))
     if CONFIG_ERROR:
@@ -1120,7 +1506,8 @@ pre{white-space:pre-wrap;font-size:12px;max-height:360px;overflow:auto;backgroun
 @media(max-width:560px){.row{grid-template-columns:minmax(0,1fr) auto}.row label{grid-column:1/-1}.add{grid-template-columns:1fr 1fr}}
 </style></head><body><main><h1>LED Weather Monitor</h1>
 <div class="card"><div class="head"><h2>Device</h2></div><table id="info"><tr><td>Loading…</td></tr></table>
-<div class="bar"><button onclick="act('/api/refresh','Forecast refresh requested.')">Refresh forecast now</button>
+<div class="bar"><button onclick="power(true)">Turn LEDs on</button><button onclick="power(false)">Turn LEDs off</button>
+<button onclick="act('/api/refresh','Forecast refresh requested.')">Refresh forecast now</button>
 <button onclick="restart()">Restart</button><button onclick="restart('/api/setup-mode')">Restart into setup hotspot</button></div></div>
 <div class="card"><div class="head"><h2>Configuration</h2><button class="s" onclick="setAll(true)">Expand all</button><button class="s" onclick="setAll(false)">Collapse all</button></div>
 <div id="cfg">Loading…</div>
@@ -1185,6 +1572,8 @@ if(andRestart)return restart(null,true);
 msg(d.restart_required?'Saved. Some changes take effect after a restart.':'Saved and applied.','ok');loadInfo()}
 async function restart(path,skip){if(!skip&&!confirm('Restart the device?'))return;await api(path||'/api/restart',{method:'POST'});setDirty(false);
 msg('Restarting… this page reloads in 20 seconds. If the device changed networks, find it at http://'+host+'.local/','ok');setTimeout(()=>location.reload(),20000)}
+async function power(on){const d=await api('/api/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on})});
+msg(d.ok?'LEDs turned '+(on?'on':'off')+'.':'Failed: '+(d.errors||[]).join('; '),d.ok?'ok':'err');loadInfo()}
 async function act(p,t){const d=await api(p,{method:'POST'});msg(d.ok?t:'Failed: '+(d.errors||[]).join('; '),d.ok?'ok':'err')}
 async function loadLogs(){const d=await api('/api/log');const l=$('#log');l.hidden=false;l.textContent=(d.error?'--- error.log ---\n'+d.error+'\n\n':'')+'--- run log ---\n'+(d.run||'')}
 loadInfo();loadConfig();setInterval(loadInfo,15000);
@@ -1225,13 +1614,15 @@ def refresh_due():
     return FORCE_REFRESH or PIN_DATA is None or time.time() - LAST_REFRESH >= CONFIG['TIME_BETWEEN_CHECKS_M'] * 60
 
 def main_loop(initialized, clock):
-    global PIN_DATA, LAST_REFRESH, FORCE_REFRESH
+    global PIN_DATA, LAST_REFRESH, FORCE_REFRESH, WAKE
     log('Starting Main Loop', initialize=True)
     useLEDs = False if initialized else True
+    woke, WAKE = WAKE, False
     try:
-        if clock and initialized and not refresh_due():
-            # Clock mode wakes every LED step: no network, just move the marker using the cached forecast
-            log('Clock step: advancing marker from cached forecast')
+        if initialized and not refresh_due() and (clock or woke):
+            # Clock mode wakes every LED step, and either mode wakes when switched on/off remotely:
+            # no network, just redraw using the cached forecast
+            log('Redrawing from cached forecast')
             local_time_dst()
             if is_off_hours():
                 set_LEDs(color='off')
@@ -1241,6 +1632,7 @@ def main_loop(initialized, clock):
         FORCE_REFRESH = False
         manage_wifi('connect', useLEDs=useLEDs)
         validate_internet_connection(useLEDs=useLEDs)
+        start_ssdp()                # (re)join Alexa discovery if the connection or IP changed
         update_RTC(useLEDs)
         local_time_dst()
         if is_off_hours():
@@ -1261,6 +1653,7 @@ def main():
     print('Starting up....')
     initialized = False
     load_config()
+    load_power_state()
     clock = is_clock()
     try:
         init_neopixel()
@@ -1286,6 +1679,7 @@ def main():
     if force_setup or not manage_wifi('connect'):
         run_setup_mode()        # never returns
     start_web_server()
+    start_ssdp()
     if CONFIG_ERROR:
         log('Not driving LEDs until the configuration is fixed on the web page')
         while True:

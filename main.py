@@ -86,7 +86,8 @@ BASE_CONFIG = {
                                        # manual: ignore ON/OFF_HOUR, on/off only from Alexa / Home Assistant / web page
         "ON_HOUR" : 7,
         "OFF_HOUR" : 22,
-        "BRIGHTNESS" : 10
+        "BRIGHTNESS" : 10,             # 100 = half power unless BRIGHTNESS_OVERRIDE is on
+        "BRIGHTNESS_OVERRIDE" : False  # true = BRIGHTNESS 100 is full power (current-time LED gets hard to pick out)
     },
     "SMART_HOME" : {
         "ALEXA" : True,                # appear to Alexa as a dimmable light (local Hue bridge emulation, needs WEB.PORT 80)
@@ -823,6 +824,11 @@ def set_power(on, source):
         set_LEDs(color='off')
     WAKE = True
 
+def led_brightness():
+    # Brightness actually sent to the LEDs: the setting is scaled to half unless overridden,
+    # so the current-time LED (always full power) stands out from the rest.
+    return CONFIG['LED']['BRIGHTNESS'] * (1 if CONFIG['LED'].get('BRIGHTNESS_OVERRIDE') else 0.5)
+
 def set_brightness(level, source):
     global WAKE
     level = max(1, min(100, int(round(level))))
@@ -874,13 +880,13 @@ def send_map_to_leds(pinData):
     for hour in pinData.keys():
         value = pinData[hour]
         rainData[hour] = value['rain']
-    set_LEDs(strip=NP['RAIN'], pinMap=rainData, brightness=CONFIG['LED']['BRIGHTNESS'], greenRed=True)
+    set_LEDs(strip=NP['RAIN'], pinMap=rainData, brightness=led_brightness(), greenRed=True)
     if 'TEMP' in NP:            # clock inner ring, or bar TEMPERATURE_STRIP
         tempData = {}
         for hour in pinData.keys():
             value = pinData[hour]
             tempData[hour] = value['temp']
-        set_LEDs(strip=NP['TEMP'], pinMap=tempData, brightness=CONFIG['LED']['BRIGHTNESS'], blueRed=True)
+        set_LEDs(strip=NP['TEMP'], pinMap=tempData, brightness=led_brightness(), blueRed=True)
 
 def write_error_log(message):
     log('Writing error log')
@@ -1168,7 +1174,10 @@ def handle_hue(conn, method, path, body):
         return hue_error(conn, 2, '/lights/1/state', 'body contains invalid json')
     results = []
     if 'bri' in req:
-        set_brightness(max(1, min(254, int(req['bri']))) * 100 / 254, 'Alexa')
+        level = max(1, min(254, int(req['bri']))) * 100 / 254
+        if CONFIG['LED'].get('BRIGHTNESS_OVERRIDE'):
+            level = min(level, 50)      # Alexa never takes the LEDs above half power
+        set_brightness(level, 'Alexa')
         results.append({'success': {'/lights/1/state/bri': req['bri']}})
     if 'on' in req:
         set_power(req['on'], 'Alexa')
@@ -1548,7 +1557,8 @@ if(isObj(o[k])&&Object.keys(o[k]).length&&!confirm('Remove '+p+' and everything 
 function field(o,k,p,inBase){const v=o[k],set=x=>{o[k]=x;setDirty(true)};let inp;
 if(choices[p]){inp=el('select');const opts=choices[p].includes(v)?choices[p]:[v,...choices[p]];
 for(const c of opts)inp.append(el('option',{value:c,textContent:c,selected:c==v}));inp.onchange=()=>set(inp.value)}
-else if(typeof v=='boolean'){inp=el('input',{type:'checkbox',checked:v});inp.onchange=()=>set(inp.checked)}
+else if(typeof v=='boolean'){inp=el('input',{type:'checkbox',checked:v});inp.onchange=()=>{
+if(p=='LED.BRIGHTNESS_OVERRIDE'&&inp.checked&&!confirm('Going higher than 50% brightness will make the current time hard to read')){inp.checked=false;return}set(inp.checked)}}
 else if(typeof v=='number'){inp=el('input',{type:'number',step:'any',value:v});inp.oninput=()=>{if(inp.value!=='')set(Number(inp.value))}}
 else if(Array.isArray(v)){inp=el('input',{value:JSON.stringify(v)});inp.oninput=()=>{try{set(JSON.parse(inp.value));inp.style.outline=''}catch(e){inp.style.outline='2px solid var(--bad)'}}}
 else{const s=/PSK|PASSWORD/i.test(k);inp=el('input',{type:s?'password':'text',value:v==null?'':v});

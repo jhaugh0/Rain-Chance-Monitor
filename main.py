@@ -28,6 +28,9 @@ WAKE = False            # set when the LEDs are switched on/off remotely: redraw
 POWER_STATE_FILE = 'power_state'   # on/off state remembered across restarts in 'manual' schedule mode
 OVERRIDE = None         # 'schedule' mode: (on, scheduled_on_when_set) until the schedule next changes
 MANUAL_ON = True        # 'manual' mode: whether the LEDs are on
+UPDATE_NOW = False      # set by the web page: check GitHub for a new main.py on the next pass
+LAST_AUTO_UPDATE = None # (year, day of year) of the last update check; None = re-arm for the next AUTO_UPDATE_TIME
+UPDATE_STATUS = 'not checked since startup'
 
 RTC = machine.RTC()
 WLAN = network.WLAN(network.STA_IF)
@@ -45,7 +48,8 @@ _LAST_TICKS = time.ticks_ms()
 
 BASE_CONFIG = {
     "TIME_BETWEEN_CHECKS_M" : 15,
-    "AUTO_UPDATE" : True,                  # pull main.py from GitHub at ON_HOUR / OFF_HOUR
+    "AUTO_UPDATE" : True,                  # check GitHub for a new main.py once a day
+    "AUTO_UPDATE_TIME" : "03:00",          # local time (24-hour HH:MM) for the daily update check
     "NETWORK" : {
         "SSID" : "",
         "PSK" : "",
@@ -87,7 +91,9 @@ BASE_CONFIG = {
         "ON_HOUR" : 7,
         "OFF_HOUR" : 22,
         "BRIGHTNESS" : 10,             # 100 = half power unless BRIGHTNESS_OVERRIDE is on
-        "BRIGHTNESS_OVERRIDE" : False  # true = BRIGHTNESS 100 is full power (current-time LED gets hard to pick out)
+        "BRIGHTNESS_OVERRIDE" : False, # true = BRIGHTNESS 100 is full power (current-time LED gets hard to pick out)
+        "TIME_SLICE_BRIGHTNESS" : False, # true = only the current time and the hour after it keep BRIGHTNESS,
+        "TIME_SLICE_DIM_PERCENT" : 50    #   every other LED is dimmed by this percentage (0-100)
     },
     "SMART_HOME" : {
         "ALEXA" : True,                # appear to Alexa as a dimmable light (local Hue bridge emulation, needs WEB.PORT 80)
@@ -117,6 +123,11 @@ TIMEZONE_LIST = (
 TIMEZONES = {name: (hours, dst) for name, hours, dst in TIMEZONE_LIST}
 
 # Settings limited to a fixed set of values (shown as drop-downs on the web page).
+# Number settings limited to a range: (lowest, highest).
+RANGES = {
+    'LED.TIME_SLICE_DIM_PERCENT': (0, 100),
+}
+
 CHOICES = {
     'HARDWARE.TYPE': ['bar', 'clock'],
     'HARDWARE.CLOCK_CONFIG.DIRECTION': ['cw', 'ccw'],
@@ -208,29 +219,70 @@ class Check_for_updates():
         with open('main.py', 'w') as f:
             f.write(file)
     def main(self):
-        if not CONFIG.get('AUTO_UPDATE', True):
-            log('  >> AUTO_UPDATE is disabled, skipping update check')
-            return
-        if HOUR != CONFIG['LED']['ON_HOUR'] and HOUR != CONFIG['LED']['OFF_HOUR'] and MINUTE != 0:
-            log('  >> Not the ON_HOUR or OFF_HOUR, skipping update check')
-            set_LEDs(strip=NP['RAIN'], color='yellow', brightness=1)
-            return
+        # Returns a short result for the web page; restarts the device if a new version was installed.
         current_version = self.get_version_from_disk()
         latest_version = self.get_version_from_github()
         if latest_version == '':
             log('  >> Failed getting newest version hash')
-            return
+            return 'could not reach GitHub'
         if current_version != latest_version:
             log(f'  >> New version found\n  Current version: {current_version}\n  New version:     {latest_version}')
             content = self.get_latest_file_version()
             if content == '':
                 log('  >> Failed getting latest main.py file, aborting update')
-                return
+                return 'new version found but the download failed'
             self.write_new_version(file=content, version=latest_version)
             log('\nResetting')
             machine.reset()
-        else:
-            log(f'No new version found\n  Current version: {current_version}\n  Latest version:  {latest_version}')
+        log(f'No new version found\n  Current version: {current_version}\n  Latest version:  {latest_version}')
+        return 'up to date (' + latest_version[:7] + ')'
+
+def parse_hhmm(text):
+    # '03:00' -> (3, 0); None if it isn't a valid 24-hour time.
+    try:
+        h, m = [int(x) for x in str(text).split(':')]
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h, m
+    except Exception:
+        pass
+    return None
+
+def update_time():
+    return parse_hhmm(CONFIG.get('AUTO_UPDATE_TIME')) or (3, 0)
+
+def seconds_until_update():
+    now = local_now()
+    h, m = update_time()
+    diff = (h * 3600 + m * 60) - (now[3] * 3600 + now[4] * 60 + now[5])
+    return diff if diff > 0 else diff + 86400
+
+def auto_update_due():
+    # True on the first pass at or after AUTO_UPDATE_TIME each day (once the clock is synced).
+    global LAST_AUTO_UPDATE
+    if not CONFIG.get('AUTO_UPDATE', True) or time.localtime()[0] < 2024:
+        return False
+    now = local_now()
+    today = (now[0], now[7])
+    past_time = (now[3], now[4]) >= update_time()
+    if LAST_AUTO_UPDATE is None:
+        # Just started, or the schedule changed: wait for the next AUTO_UPDATE_TIME rather than checking now.
+        LAST_AUTO_UPDATE = today if past_time else ()
+        return False
+    return past_time and LAST_AUTO_UPDATE != today
+
+def run_update_check(manual):
+    global UPDATE_NOW, LAST_AUTO_UPDATE, UPDATE_STATUS
+    UPDATE_NOW = False
+    now = local_now()
+    LAST_AUTO_UPDATE = (now[0], now[7])
+    log('Checking for updates (' + ('requested from web page' if manual else 'scheduled') + ')')
+    when = '{:04d}-{:02d}-{:02d} {:02d}:{:02d}'.format(now[0], now[1], now[2], now[3], now[4])
+    UPDATE_STATUS = when + ' (' + ('manual' if manual else 'scheduled') + '): checking...'
+    try:
+        result = Check_for_updates().main()
+    except Exception as e:
+        result = 'failed: ' + str(e)
+    UPDATE_STATUS = when + ' (' + ('manual' if manual else 'scheduled') + '): ' + result
 
 class WeatherGOV():
     def __init__(self):
@@ -314,7 +366,7 @@ def wait(seconds, interruptible=False):
     end = time.ticks_add(time.ticks_ms(), int(seconds * 1000))
     while True:
         remaining = time.ticks_diff(end, time.ticks_ms())
-        if remaining <= 0 or (interruptible and (FORCE_REFRESH or WAKE)):
+        if remaining <= 0 or (interruptible and (FORCE_REFRESH or WAKE or UPDATE_NOW)):
             return
         step = min(remaining, 250)
         if not service_web(step):
@@ -333,6 +385,8 @@ def delay():
         seconds_to_hour = 3600 - seconds_into_hour
         check_seconds = CONFIG['TIME_BETWEEN_CHECKS_M'] * 60
         delay = seconds_to_hour if seconds_to_hour <= check_seconds else check_seconds
+    if CONFIG.get('AUTO_UPDATE', True) and time.localtime()[0] >= 2024:
+        delay = min(delay, seconds_until_update())     # wake right at AUTO_UPDATE_TIME
     log(f'  Delaying for {delay} seconds, resume time: {time.localtime(time.time() + delay)}')
     wait(delay, interruptible=True)
 
@@ -631,9 +685,12 @@ def set_LEDs(strip=None, pinMap=None, color='', brightness=50, RGBValue=(0, 0, 0
             key = 'RAIN' if strip is NP['RAIN'] else 'TEMP'
             changed = set_clock_pixels(strip, key, pinMap, brightness, blueRed, greenRed)
         else:
+            slice_on, dimmed = time_slice(brightness)
             for hour, value in pinMap.items():
                 if hour == HOUR:
                     level = 100
+                elif slice_on:
+                    level = brightness if hour == HOUR + 1 else dimmed
                 elif hour < HOUR:
                     level = round(brightness / 4)
                 else:
@@ -704,11 +761,20 @@ def clock_marker(per_hour):
     seconds = (MINUTE * 60) + SECOND
     return min(seconds * per_hour // 3600, per_hour - 1)
 
+def time_slice(brightness):
+    # (whether time slice brightness is on, level for LEDs outside the current time + next hour)
+    if not CONFIG['LED'].get('TIME_SLICE_BRIGHTNESS'):
+        return False, brightness
+    dim = max(0, min(100, CONFIG['LED'].get('TIME_SLICE_DIM_PERCENT', 50)))
+    return True, brightness * (100 - dim) / 100
+
 def set_clock_pixels(strip, key, pinMap, brightness, blueRed=False, greenRed=False):
     #Paint a ring: the next HOURS hours, one group of LEDs per hour.
     #In the current hour's group the LED at the current time is 100%, LEDs already passed are dimmed.
+    #With time slice brightness, the LEDs covering the next 60 minutes keep the brightness and the rest are dimmed.
     per_hour = CLOCK['PER_HOUR'][key]
     mark = clock_marker(per_hour)
+    slice_on, dimmed = time_slice(brightness)
     changed = False
     for ahead in range(CLOCK['HOURS']):
         hour = (HOUR + ahead) % 24
@@ -717,6 +783,9 @@ def set_clock_pixels(strip, key, pinMap, brightness, blueRed=False, greenRed=Fal
         for i in range(per_hour):
             if ahead == 0 and i == mark:
                 level = 100
+            elif slice_on:
+                k = ahead * per_hour + i            # LEDs from the current-time marker onwards
+                level = brightness if mark < k <= mark + per_hour else dimmed
             elif ahead == 0 and i < mark:
                 level = round(brightness / 4)
             else:
@@ -1008,7 +1077,7 @@ def dns_reply():
 
 SSDP_GROUP = '239.255.255.250'
 HUE_USER = 'ledweathermonitor'      # handed to the Echo when it "pairs"; any username is accepted
-OWN_API = ('info', 'config', 'log', 'refresh', 'restart', 'setup-mode', 'state')
+OWN_API = ('info', 'config', 'log', 'refresh', 'restart', 'setup-mode', 'state', 'update', 'update-check')
 
 def alexa_enabled():
     return bool(CONFIG.get('SMART_HOME', {}).get('ALEXA', True))
@@ -1212,6 +1281,31 @@ def set_state_from_web(conn, body):
         set_power(on, 'Remote')
     respond(conn, power_status())
 
+def set_update_from_web(conn, body):
+    # Auto-update settings from the web page: JSON with any of auto (true/false), time ('HH:MM').
+    global LAST_AUTO_UPDATE
+    try:
+        req = json.loads(body.decode() or '{}')
+        if not isinstance(req, dict):
+            raise ValueError('body must be a JSON object')
+    except Exception as e:
+        return respond(conn, {'ok': False, 'errors': [str(e)]}, '400 Bad Request')
+    errors = []
+    auto, when = req.get('auto'), req.get('time')
+    if auto is not None and not isinstance(auto, bool):
+        errors.append('auto must be true or false')
+    if when is not None and parse_hhmm(when) is None:
+        errors.append('time must be a 24-hour time like 03:00')
+    if errors:
+        return respond(conn, {'ok': False, 'errors': errors}, '400 Bad Request')
+    if auto is not None:
+        save_setting('AUTO_UPDATE', auto)
+    if when is not None:
+        save_setting('AUTO_UPDATE_TIME', '{:02d}:{:02d}'.format(*parse_hhmm(when)))
+    LAST_AUTO_UPDATE = None         # next check at the (new) time, not right away
+    log('Remote: automatic updates ' + ('on, daily at ' + CONFIG['AUTO_UPDATE_TIME'] if CONFIG.get('AUTO_UPDATE', True) else 'off'))
+    respond(conn, {'ok': True, 'auto': CONFIG.get('AUTO_UPDATE', True), 'time': CONFIG['AUTO_UPDATE_TIME']})
+
 def service_web(timeout_ms=0):
     # Handle any pending web/DNS traffic, blocking up to timeout_ms. Returns False if no server is running.
     if POLLER is None:
@@ -1300,7 +1394,7 @@ def authorized(headers):
     return headers.get('authorization', '') == 'Basic ' + token
 
 def handle_http(conn):
-    global FORCE_REFRESH, RESTART_PENDING
+    global FORCE_REFRESH, RESTART_PENDING, UPDATE_NOW
     method, path, headers, body = read_request(conn)
     if is_hue_path(path):
         return handle_hue(conn, method, path, body)     # Alexa can't log in, so these skip the password
@@ -1313,7 +1407,7 @@ def handle_http(conn):
         respond(conn, device_info())
     elif path == '/api/config' and method == 'GET':
         respond(conn, {'config': read_saved_config(), 'base': BASE_CONFIG,
-                       'choices': CHOICES, 'restart_keys': RESTART_KEYS})
+                       'choices': CHOICES, 'ranges': RANGES, 'restart_keys': RESTART_KEYS})
     elif path == '/api/config' and method == 'POST':
         save_config_from_web(conn, body)
     elif path == '/api/state' and method == 'GET':
@@ -1324,6 +1418,13 @@ def handle_http(conn):
         respond(conn, {'run': Run_Log, 'error': read_text(ERROR_LOG)})
     elif path == '/api/refresh' and method == 'POST':
         FORCE_REFRESH = True
+        respond(conn, {'ok': True})
+    elif path == '/api/update' and method == 'POST':
+        set_update_from_web(conn, body)
+    elif path == '/api/update-check' and method == 'POST':
+        if AP_MODE:
+            return respond(conn, {'ok': False, 'errors': ['not connected to the internet (setup hotspot mode)']})
+        UPDATE_NOW = True
         respond(conn, {'ok': True})
     elif path == '/api/restart' and method == 'POST':
         respond(conn, {'ok': True})
@@ -1376,6 +1477,10 @@ def check_types(new, base, path, errors):
                 new[key] = int(value)
         elif isinstance(default, str) and not isinstance(value, str):
             new[key] = str(value)
+        if name in RANGES and isinstance(new[key], (int, float)) and not isinstance(new[key], bool):
+            low, high = RANGES[name]
+            if not low <= new[key] <= high:
+                errors.append('{} must be from {} to {}'.format(name, low, high))
         if name in CHOICES and new[key] not in CHOICES[name]:
             errors.append(name + ' must be one of ' + ', '.join(CHOICES[name]))
 
@@ -1476,6 +1581,7 @@ def device_info():
                               + ('' if web_port() == 80 else ', needs WEB.PORT 80')) if alexa_enabled() else 'disabled')
     add('Last forecast', lambda: ('never' if PIN_DATA is None else fmt_duration(time.time() - LAST_REFRESH) + ' ago'))
     add('Code version', lambda: (read_text(VERSION_TRACKER_FILE)[:7] or 'unknown'))
+    add('Last update check', lambda: UPDATE_STATUS)
     if CONFIG_ERROR:
         info.append(['Config problem', CONFIG_ERROR])
     add('Last error', lambda: read_text(ERROR_LOG, 300) or 'none')
@@ -1497,7 +1603,7 @@ button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.d{color
 .row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto;gap:4px 10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--line)}
 .row label{font:13px ui-monospace,monospace;overflow-wrap:anywhere}
 .row input:not([type=checkbox]),.row select,.add input,.add select{width:100%;min-width:0;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
-.row input[type=checkbox]{justify-self:start;width:18px;height:18px;margin:6px 0}
+.row input:disabled{opacity:.45}.row input[type=checkbox]{justify-self:start;width:18px;height:18px;margin:6px 0}
 details.sec{border:1px solid var(--line);border-radius:8px;margin:10px 0;background:var(--sec)}
 details.sec details.sec{background:var(--card)}details.sec details.sec details.sec{background:var(--sec)}
 summary{cursor:pointer;padding:9px 12px;display:flex;gap:8px;align-items:center;list-style:none;font-weight:600;user-select:none}
@@ -1510,7 +1616,9 @@ summary::-webkit-details-marker{display:none}
 .add{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) auto auto;gap:8px;margin-top:8px}
 .hint{color:var(--mut);font-size:13px;margin:12px 0 0}
 .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}#dirty{color:var(--mut);font-size:13px}
-#msg{margin-top:10px;min-height:1.4em}.err{color:var(--bad)}.ok{color:var(--ok)}
+[hidden]{display:none!important}#msg,#umsg{margin-top:10px;min-height:1.4em}
+.opt{display:flex;gap:8px;align-items:center;margin:8px 0}.opt input[type=checkbox]{width:18px;height:18px;margin:0}
+.opt input[type=time]{padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}.err{color:var(--bad)}.ok{color:var(--ok)}
 pre{white-space:pre-wrap;font-size:12px;max-height:360px;overflow:auto;background:var(--bg);padding:8px;border-radius:6px}
 @media(max-width:560px){.row{grid-template-columns:minmax(0,1fr) auto}.row label{grid-column:1/-1}.add{grid-template-columns:1fr 1fr}}
 </style></head><body><main><h1>LED Weather Monitor</h1>
@@ -1518,6 +1626,10 @@ pre{white-space:pre-wrap;font-size:12px;max-height:360px;overflow:auto;backgroun
 <div class="bar"><button onclick="power(true)">Turn LEDs on</button><button onclick="power(false)">Turn LEDs off</button>
 <button onclick="act('/api/refresh','Forecast refresh requested.')">Refresh forecast now</button>
 <button onclick="restart()">Restart</button><button onclick="restart('/api/setup-mode')">Restart into setup hotspot</button></div></div>
+<div class="card"><div class="head"><h2>Updates</h2></div>
+<label class="opt"><input type="checkbox" id="au" checked onchange="saveUpd()">Install updates automatically</label>
+<div class="opt" id="aut"><label for="aut_i">Check every day at</label><input type="time" id="aut_i" value="03:00" onchange="saveUpd()"></div>
+<div class="bar"><button onclick="checkNow()">Check for updates now</button></div><div id="umsg"></div></div>
 <div class="card"><div class="head"><h2>Configuration</h2><button class="s" onclick="setAll(true)">Expand all</button><button class="s" onclick="setAll(false)">Collapse all</button></div>
 <div id="cfg">Loading…</div>
 <p class="hint"><span class="r">↻</span> takes effect after a restart. On a section it applies to everything inside it.</p>
@@ -1525,7 +1637,7 @@ pre{white-space:pre-wrap;font-size:12px;max-height:360px;overflow:auto;backgroun
 <button onclick="discard()">Discard changes</button><span id="dirty"></span></div><div id="msg"></div></div>
 <div class="card"><div class="head"><h2>Logs</h2><button class="s" onclick="loadLogs()">Load logs</button></div><pre id="log" hidden></pre></div>
 </main><script>
-const $=s=>document.querySelector(s);let cfg={},base={},choices={},rk=[],host='',dirty=false;const closed=new Set();
+const $=s=>document.querySelector(s);let cfg={},base={},choices={},ranges={},rk=[],host='',dirty=false;const closed=new Set();
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);
 const isObj=v=>v!==null&&typeof v=='object'&&!Array.isArray(v);
 function el(t,a,...kids){const e=document.createElement(t);Object.assign(e,a||{});for(const k of kids)e.append(k);return e}
@@ -1536,7 +1648,20 @@ window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};
 async function loadInfo(){const d=await api('/api/info');if(!Array.isArray(d))return;
 $('#info').innerHTML=d.map(([k,v])=>'<tr><th>'+esc(k)+'</th><td>'+esc(v)+'</td></tr>').join('');const h=d.find(x=>x[0]=='Hostname');if(h)host=h[1]}
 async function loadConfig(){const d=await api('/api/config');if(!d.config){$('#cfg').textContent='Failed to load: '+(d.errors||[]).join(', ');return}
-cfg=d.config;base=d.base;choices=d.choices;rk=d.restart_keys;setDirty(false);render();msg('')}
+cfg=d.config;base=d.base;choices=d.choices;ranges=d.ranges||{};rk=d.restart_keys;setDirty(false);render();msg('');showUpd()}
+// auto-update settings live in their own card and save immediately, so the config editor leaves them out
+const OWN_CARD=['AUTO_UPDATE','AUTO_UPDATE_TIME'];
+function umsg(t,c){const m=$('#umsg');m.textContent=t;m.className=c||''}
+function showUpd(){$('#au').checked=cfg.AUTO_UPDATE!==false;$('#aut_i').value=cfg.AUTO_UPDATE_TIME||'03:00';$('#aut').hidden=!$('#au').checked}
+async function saveUpd(){const auto=$('#au').checked,time=$('#aut_i').value;$('#aut').hidden=!auto;
+if(auto&&!time)return umsg('Enter a time for the daily update check','err');
+const d=await api('/api/update',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(auto?{auto,time}:{auto})});
+if(!d.ok)return umsg('Not saved: '+(d.errors||[]).join('; '),'err');
+cfg.AUTO_UPDATE=d.auto;cfg.AUTO_UPDATE_TIME=d.time;umsg(d.auto?'Automatic updates on, checked every day at '+d.time+'.':'Automatic updates off.','ok')}
+async function checkNow(){const d=await api('/api/update-check',{method:'POST'});
+if(!d.ok)return umsg('Failed: '+(d.errors||[]).join('; '),'err');
+umsg('Checking for updates. If a new version is found, the device installs it and restarts. The result shows under "Last update check" above.','ok');
+setTimeout(loadInfo,5000);setTimeout(loadInfo,15000)}
 function discard(){if(!dirty||confirm('Discard unsaved changes?'))loadConfig()}
 function render(){$('#cfg').replaceChildren(group(cfg,base,''))}
 function setAll(open){document.querySelectorAll('#cfg details').forEach(d=>d.open=open)}
@@ -1544,7 +1669,7 @@ function setAll(open){document.querySelectorAll('#cfg details').forEach(d=>d.ope
 function keysOf(o){return Object.keys(o).sort((a,b)=>(isObj(o[a])-isObj(o[b]))||a.localeCompare(b))}
 function badge(){return el('span',{className:'r',textContent:'↻',title:'Takes effect after a restart'})}
 function group(o,b,path){const box=el('div',{className:'grp'});
-for(const k of keysOf(o)){const p=path+k,inBase=isObj(b)&&k in b;
+for(const k of keysOf(o)){const p=path+k,inBase=isObj(b)&&k in b;if(OWN_CARD.includes(p))continue;
 box.append(isObj(o[k])?section(o,k,p,inBase?b[k]:null,inBase):field(o,k,p,inBase))}
 box.append(adder(o,path));return box}
 function section(o,k,p,b,inBase){const d=el('details',{className:'sec',open:!closed.has(p)});
@@ -1554,15 +1679,20 @@ if(rk.includes(p))s.append(badge());if(!inBase)s.append(delBtn(o,k,p));
 d.append(s,group(o[k],b,p+'.'));return d}
 function delBtn(o,k,p){return el('button',{className:'x d',textContent:'Remove',title:'Remove '+p,onclick:e=>{e.preventDefault();e.stopPropagation();
 if(isObj(o[k])&&Object.keys(o[k]).length&&!confirm('Remove '+p+' and everything in it?'))return;delete o[k];setDirty(true);render()}})}
+// settings that only apply while a true/false setting is on: greyed out otherwise
+const NEEDS={'LED.TIME_SLICE_DIM_PERCENT':'LED.TIME_SLICE_BRIGHTNESS'};
+const cfgAt=p=>p.split('.').reduce((n,k)=>isObj(n)?n[k]:undefined,cfg);
 function field(o,k,p,inBase){const v=o[k],set=x=>{o[k]=x;setDirty(true)};let inp;
 if(choices[p]){inp=el('select');const opts=choices[p].includes(v)?choices[p]:[v,...choices[p]];
 for(const c of opts)inp.append(el('option',{value:c,textContent:c,selected:c==v}));inp.onchange=()=>set(inp.value)}
 else if(typeof v=='boolean'){inp=el('input',{type:'checkbox',checked:v});inp.onchange=()=>{
-if(p=='LED.BRIGHTNESS_OVERRIDE'&&inp.checked&&!confirm('Going higher than 50% brightness will make the current time hard to read')){inp.checked=false;return}set(inp.checked)}}
-else if(typeof v=='number'){inp=el('input',{type:'number',step:'any',value:v});inp.oninput=()=>{if(inp.value!=='')set(Number(inp.value))}}
+if(p=='LED.BRIGHTNESS_OVERRIDE'&&inp.checked&&!confirm('Going higher than 50% brightness will make the current time hard to read')){inp.checked=false;return}set(inp.checked);if(Object.values(NEEDS).includes(p))render()}}
+else if(typeof v=='number'){inp=el('input',{type:'number',step:'any',value:v});if(ranges[p]){inp.min=ranges[p][0];inp.max=ranges[p][1]}
+inp.oninput=()=>{if(inp.value!=='')set(Number(inp.value))}}
 else if(Array.isArray(v)){inp=el('input',{value:JSON.stringify(v)});inp.oninput=()=>{try{set(JSON.parse(inp.value));inp.style.outline=''}catch(e){inp.style.outline='2px solid var(--bad)'}}}
 else{const s=/PSK|PASSWORD/i.test(k);inp=el('input',{type:s?'password':'text',value:v==null?'':v});
 if(s){inp.onfocus=()=>inp.type='text';inp.onblur=()=>inp.type='password'}inp.oninput=()=>set(inp.value)}
+if(NEEDS[p]&&cfgAt(NEEDS[p])!==true){inp.disabled=true;inp.title='Turn on '+NEEDS[p]+' to use this'}
 inp.id='f_'+p;const lab=el('label',{textContent:k,htmlFor:inp.id,title:p});if(rk.includes(p))lab.append(badge());
 return el('div',{className:'row'},lab,inp,inBase?el('span'):delBtn(o,k,p))}
 function adder(o,path){const where=path?path.slice(0,-1):'top level';
@@ -1629,7 +1759,8 @@ def main_loop(initialized, clock):
     useLEDs = False if initialized else True
     woke, WAKE = WAKE, False
     try:
-        if initialized and not refresh_due() and (clock or woke):
+        updating = UPDATE_NOW or auto_update_due()
+        if initialized and not updating and not refresh_due() and (clock or woke):
             # Clock mode wakes every LED step, and either mode wakes when switched on/off remotely:
             # no network, just redraw using the cached forecast
             log('Redrawing from cached forecast')
@@ -1645,11 +1776,13 @@ def main_loop(initialized, clock):
         start_ssdp()                # (re)join Alexa discovery if the connection or IP changed
         update_RTC(useLEDs)
         local_time_dst()
+        if updating:
+            run_update_check(UPDATE_NOW)    # restarts the device if a new version is installed
         if is_off_hours():
             log('It is currently off hours, skipping LED update.')
             set_LEDs(color='off')
             return
-        Check_for_updates().main()
+        set_LEDs(strip=NP['RAIN'], color='yellow', brightness=1)
         hourMap = map_hours_to_pins(clock)
         PIN_DATA, LAST_REFRESH = hourMap, time.time()
         send_map_to_leds(hourMap)

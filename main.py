@@ -21,6 +21,7 @@ POINT_CACHE_SECONDS = 24 * 3600
 FORCE_SETUP_FILE = 'force_setup'   # written by the web page to boot straight into the setup hotspot
 Run_Log = ''
 CLOCK = {}          # filled by generate_clock_map() when LED TYPE is 'clock'
+CLOCK_HOURS = 12    # hour groups around each clock ring
 PIN_DATA = None     # last forecast pulled from weather.gov (reused between LED steps)
 LAST_REFRESH = 0    # time.time() of the last full network refresh
 FORCE_REFRESH = False   # set by the web page to pull a new forecast immediately
@@ -86,12 +87,12 @@ BASE_CONFIG = {
         "LONGITUDE" : ""
     },
     "LED" : {                        # applies to both bar and clock displays
-        "SCHEDULE_MODE" : "schedule",  # schedule: ON/OFF_HOUR, voice/remote commands override until the next change
-                                       # manual: ignore ON/OFF_HOUR, on/off only from Alexa / Home Assistant / web page
-        "ON_HOUR" : 7,
-        "OFF_HOUR" : 22,
-        "BRIGHTNESS" : 10,             # 100 = half power unless BRIGHTNESS_OVERRIDE is on
-        "BRIGHTNESS_OVERRIDE" : False, # true = BRIGHTNESS 100 is full power (current-time LED gets hard to pick out)
+        "SCHEDULE_MODE" : "schedule",  # schedule: SCHEDULE_ON/OFF_HOUR, voice/remote commands override until the next change
+                                       # manual: ignore SCHEDULE_ON/OFF_HOUR, on/off only from Alexa / Home Assistant / web page
+        "SCHEDULE_ON_HOUR" : 7,
+        "SCHEDULE_OFF_HOUR" : 22,
+        "BRIGHTNESS" : 10,             # 100 = half power unless MAXIMUM_BRIGHTNESS_OVERRIDE is on
+        "MAXIMUM_BRIGHTNESS_OVERRIDE" : False, # true = BRIGHTNESS 100 is full power (current-time LED gets hard to pick out)
         "TIME_SLICE_BRIGHTNESS" : False, # true = only the current time and the hour after it keep BRIGHTNESS,
         "TIME_SLICE_DIM_PERCENT" : 50    #   every other LED is dimmed by this percentage (0-100)
     },
@@ -419,6 +420,31 @@ def del_path(config, path):
         return True
     return False
 
+# Settings that were renamed: old path -> new path. Saved values move across instead of being lost.
+RENAMED = (
+    ('LED.ON_HOUR', 'LED.SCHEDULE_ON_HOUR'),
+    ('LED.OFF_HOUR', 'LED.SCHEDULE_OFF_HOUR'),
+    ('LED.BRIGHTNESS_OVERRIDE', 'LED.MAXIMUM_BRIGHTNESS_OVERRIDE'),
+)
+REMOVED = ('HARDWARE.CLOCK_CONFIG.RATIO',)     # now worked out from OUTER_RING / INNER_RING
+
+def migrate_config(config):
+    # Bring an older saved config up to date. Returns True if anything changed.
+    changed = False
+    for old, new in RENAMED:
+        value = get_path(config, old, MISSING)
+        if value is MISSING:
+            continue
+        if get_path(config, new, MISSING) is MISSING:
+            set_path(config, new, value)
+        del_path(config, old)
+        changed = True
+    for path in REMOVED:
+        if get_path(config, path, MISSING) is not MISSING:
+            del_path(config, path)
+            changed = True
+    return changed
+
 def merge_defaults(config, base):
     # Add any missing keys (at every level) from base into config. Returns True if anything was added.
     changed = False
@@ -455,7 +481,8 @@ def load_config():
     except Exception as e:
         log(f'Failed to load configuration ({e}), writing default config')
         config = {}
-    if merge_defaults(config, BASE_CONFIG):
+    changed = migrate_config(config)
+    if merge_defaults(config, BASE_CONFIG) or changed:
         write_config(config)
     CONFIG = config
 
@@ -735,14 +762,22 @@ def temp_strip():
     # The temperature strip/ring, or the rain strip when a bar display has no temperature strip.
     return NP['TEMP'] if 'TEMP' in NP else NP['RAIN']
 
+def ring_problem(outer, inner):
+    # Why OUTER_RING / INNER_RING can't be split into CLOCK_HOURS equal groups, or '' if they can.
+    for name, count in (('OUTER_RING', outer), ('INNER_RING', inner)):
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0 or count % CLOCK_HOURS:
+            return '{} must be a whole multiple of {} (one equal group of LEDs per hour)'.format(name, CLOCK_HOURS)
+    return ''
+
 def generate_clock_map():
-    #Work out how the two rings are split into per-hour groups of LEDs.
+    #Work out how the two rings are split into per-hour groups of LEDs (the ratio comes from the ring sizes).
     global CLOCK
     ring = clock_cfg()
-    outer_per, inner_per = [int(x) for x in ring.get('RATIO', '10:4').split(':')]
-    hours = ring['OUTER_RING'] // outer_per
-    if hours * outer_per != ring['OUTER_RING'] or hours * inner_per != ring['INNER_RING']:
-        raise ValueError('OUTER_RING / INNER_RING do not divide evenly by RATIO')
+    problem = ring_problem(ring['OUTER_RING'], ring['INNER_RING'])
+    if problem:
+        raise ValueError(problem)
+    hours = CLOCK_HOURS
+    outer_per, inner_per = ring['OUTER_RING'] // hours, ring['INNER_RING'] // hours
     CLOCK = {
         'HOURS': hours,                                    # hour groups around each ring (12)
         'PER_HOUR': {'RAIN': outer_per, 'TEMP': inner_per},  # LEDs per hour group, per ring
@@ -828,10 +863,10 @@ def schedule_mode():
     return CONFIG['LED'].get('SCHEDULE_MODE', 'schedule')
 
 def scheduled_on():
-    # What ON_HOUR / OFF_HOUR say, ignoring any override.
+    # What SCHEDULE_ON_HOUR / SCHEDULE_OFF_HOUR say, ignoring any override.
     if 'HOUR' not in globals():
         return True
-    return not (HOUR >= CONFIG['LED']['OFF_HOUR'] or HOUR < CONFIG['LED']['ON_HOUR'])
+    return not (HOUR >= CONFIG['LED']['SCHEDULE_OFF_HOUR'] or HOUR < CONFIG['LED']['SCHEDULE_ON_HOUR'])
 
 def leds_should_be_on():
     global OVERRIDE
@@ -896,7 +931,7 @@ def set_power(on, source):
 def led_brightness():
     # Brightness actually sent to the LEDs: the setting is scaled to half unless overridden,
     # so the current-time LED (always full power) stands out from the rest.
-    return CONFIG['LED']['BRIGHTNESS'] * (1 if CONFIG['LED'].get('BRIGHTNESS_OVERRIDE') else 0.5)
+    return CONFIG['LED']['BRIGHTNESS'] * (1 if CONFIG['LED'].get('MAXIMUM_BRIGHTNESS_OVERRIDE') else 0.5)
 
 def set_brightness(level, source):
     global WAKE
@@ -937,7 +972,7 @@ def power_text():
         return text + ' (manual mode, schedule ignored)'
     if s['override']:
         return text + ' (override until the schedule next changes)'
-    return text + ' (schedule {}:00 to {}:00)'.format(CONFIG['LED']['ON_HOUR'], CONFIG['LED']['OFF_HOUR'])
+    return text + ' (schedule {}:00 to {}:00)'.format(CONFIG['LED']['SCHEDULE_ON_HOUR'], CONFIG['LED']['SCHEDULE_OFF_HOUR'])
 
 def send_map_to_leds(pinData):
     if is_clock():
@@ -1244,7 +1279,7 @@ def handle_hue(conn, method, path, body):
     results = []
     if 'bri' in req:
         level = max(1, min(254, int(req['bri']))) * 100 / 254
-        if CONFIG['LED'].get('BRIGHTNESS_OVERRIDE'):
+        if CONFIG['LED'].get('MAXIMUM_BRIGHTNESS_OVERRIDE'):
             level = min(level, 50)      # Alexa never takes the LEDs above half power
         set_brightness(level, 'Alexa')
         results.append({'success': {'/lights/1/state/bri': req['bri']}})
@@ -1450,6 +1485,7 @@ def read_text(path, limit=3000):
 def read_saved_config():
     try:
         config = read_config_file()
+        migrate_config(config)
         merge_defaults(config, BASE_CONFIG)
         return config
     except Exception:
@@ -1503,7 +1539,12 @@ def save_config_from_web(conn, body):
         if not isinstance(new, dict):
             raise ValueError('configuration must be a JSON object')
         errors = []
+        migrate_config(new)
         check_types(new, BASE_CONFIG, '', errors)
+        if get_path(new, 'HARDWARE.TYPE') == 'clock':
+            problem = ring_problem(get_path(new, 'HARDWARE.CLOCK_CONFIG.OUTER_RING'), get_path(new, 'HARDWARE.CLOCK_CONFIG.INNER_RING'))
+            if problem:
+                errors.append('HARDWARE.CLOCK_CONFIG.' + problem)
         if errors:
             return respond(conn, {'ok': False, 'errors': errors}, '400 Bad Request')
         merge_defaults(new, BASE_CONFIG)
@@ -1603,7 +1644,7 @@ button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.d{color
 .row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto;gap:4px 10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--line)}
 .row label{font:13px ui-monospace,monospace;overflow-wrap:anywhere}
 .row input:not([type=checkbox]),.row select,.add input,.add select{width:100%;min-width:0;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
-.row input:disabled{opacity:.45}.row input[type=checkbox]{justify-self:start;width:18px;height:18px;margin:6px 0}
+.row input:disabled{opacity:.45}.row.sub label{padding-left:20px}.row.sub label::before{content:"↳ ";color:var(--mut)}.row input[type=checkbox]{justify-self:start;width:18px;height:18px;margin:6px 0}
 details.sec{border:1px solid var(--line);border-radius:8px;margin:10px 0;background:var(--sec)}
 details.sec details.sec{background:var(--card)}details.sec details.sec details.sec{background:var(--sec)}
 summary{cursor:pointer;padding:9px 12px;display:flex;gap:8px;align-items:center;list-style:none;font-weight:600;user-select:none}
@@ -1669,8 +1710,11 @@ function setAll(open){document.querySelectorAll('#cfg details').forEach(d=>d.ope
 function keysOf(o){return Object.keys(o).sort((a,b)=>(isObj(o[a])-isObj(o[b]))||a.localeCompare(b))}
 function badge(){return el('span',{className:'r',textContent:'↻',title:'Takes effect after a restart'})}
 function group(o,b,path){const box=el('div',{className:'grp'});
-for(const k of keysOf(o)){const p=path+k,inBase=isObj(b)&&k in b;if(OWN_CARD.includes(p))continue;
-box.append(isObj(o[k])?section(o,k,p,inBase?b[k]:null,inBase):field(o,k,p,inBase))}
+for(const k of keysOf(o)){const p=path+k,inBase=isObj(b)&&k in b;if(OWN_CARD.includes(p)||SHOW_IF[p])continue;
+box.append(isObj(o[k])?section(o,k,p,inBase?b[k]:null,inBase):field(o,k,p,inBase));
+for(const [c,[parent,want]] of Object.entries(SHOW_IF)){const ck=c.slice(path.length);
+if(parent==p&&c.startsWith(path)&&ck in o&&cfgAt(parent)===want){const r=field(o,ck,c,isObj(b)&&ck in b);r.classList.add('sub');box.append(r)}}}
+if(path=='HARDWARE.CLOCK_CONFIG.')box.append(ratioRow(o));
 box.append(adder(o,path));return box}
 function section(o,k,p,b,inBase){const d=el('details',{className:'sec',open:!closed.has(p)});
 d.ontoggle=()=>{d.open?closed.delete(p):closed.add(p)};const n=Object.keys(o[k]).length;
@@ -1681,14 +1725,21 @@ function delBtn(o,k,p){return el('button',{className:'x d',textContent:'Remove',
 if(isObj(o[k])&&Object.keys(o[k]).length&&!confirm('Remove '+p+' and everything in it?'))return;delete o[k];setDirty(true);render()}})}
 // settings that only apply while a true/false setting is on: greyed out otherwise
 const NEEDS={'LED.TIME_SLICE_DIM_PERCENT':'LED.TIME_SLICE_BRIGHTNESS'};
+// settings shown only when another setting has a given value, listed (in this order) right under it
+const SHOW_IF={'LED.SCHEDULE_ON_HOUR':['LED.SCHEDULE_MODE','schedule'],'LED.SCHEDULE_OFF_HOUR':['LED.SCHEDULE_MODE','schedule']};
+const isParent=p=>Object.values(NEEDS).includes(p)||Object.values(SHOW_IF).some(x=>x[0]==p);
+let updRatio=()=>{};
+function ratioRow(o){const out=el('span');updRatio=()=>{const a=o.OUTER_RING,b=o.INNER_RING,ok=[a,b].every(n=>Number.isInteger(n)&&n>0&&n%12==0);
+out.textContent=ok?(a/12)+':'+(b/12)+'  (LEDs per hour, outer:inner)':'OUTER_RING and INNER_RING must both be multiples of 12';out.className=ok?'':'err'};updRatio();
+return el('div',{className:'row'},el('label',{textContent:'RATIO',title:'Worked out from OUTER_RING and INNER_RING'}),out,el('span'))}
 const cfgAt=p=>p.split('.').reduce((n,k)=>isObj(n)?n[k]:undefined,cfg);
 function field(o,k,p,inBase){const v=o[k],set=x=>{o[k]=x;setDirty(true)};let inp;
 if(choices[p]){inp=el('select');const opts=choices[p].includes(v)?choices[p]:[v,...choices[p]];
-for(const c of opts)inp.append(el('option',{value:c,textContent:c,selected:c==v}));inp.onchange=()=>set(inp.value)}
+for(const c of opts)inp.append(el('option',{value:c,textContent:c,selected:c==v}));inp.onchange=()=>{set(inp.value);if(isParent(p))render()}}
 else if(typeof v=='boolean'){inp=el('input',{type:'checkbox',checked:v});inp.onchange=()=>{
-if(p=='LED.BRIGHTNESS_OVERRIDE'&&inp.checked&&!confirm('Going higher than 50% brightness will make the current time hard to read')){inp.checked=false;return}set(inp.checked);if(Object.values(NEEDS).includes(p))render()}}
+if(p=='LED.MAXIMUM_BRIGHTNESS_OVERRIDE'&&inp.checked&&!confirm('Going higher than 50% brightness will make the current time hard to read')){inp.checked=false;return}set(inp.checked);if(isParent(p))render()}}
 else if(typeof v=='number'){inp=el('input',{type:'number',step:'any',value:v});if(ranges[p]){inp.min=ranges[p][0];inp.max=ranges[p][1]}
-inp.oninput=()=>{if(inp.value!=='')set(Number(inp.value))}}
+inp.oninput=()=>{if(inp.value!==''){set(Number(inp.value));if(/RING$/.test(p))updRatio()}}}
 else if(Array.isArray(v)){inp=el('input',{value:JSON.stringify(v)});inp.oninput=()=>{try{set(JSON.parse(inp.value));inp.style.outline=''}catch(e){inp.style.outline='2px solid var(--bad)'}}}
 else{const s=/PSK|PASSWORD/i.test(k);inp=el('input',{type:s?'password':'text',value:v==null?'':v});
 if(s){inp.onfocus=()=>inp.type='text';inp.onblur=()=>inp.type='password'}inp.oninput=()=>set(inp.value)}
